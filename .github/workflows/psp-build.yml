@@ -1,0 +1,118 @@
+name: PSP game (EBOOT)
+
+# Builds the PSP game with the pspdev toolchain and publishes OptiCraft-PSP.zip:
+#   - as a workflow artifact on every run
+#   - as the prerelease "psp-latest" (one stable download link)
+# The zip holds PSP/GAME/OptiCraft/EBOOT.PBP; assets.pak is not in the repo and stays on the PSP.
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [psp-port, psp-cleanup]
+    paths:
+      - "src/**"
+      - "cmake/**"
+      - "external/**"
+      - "assets/psp/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/psp-build.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: psp-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  psp-eboot:
+    name: PSP EBOOT
+    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    container: pspdev/pspdev:latest
+    steps:
+      - name: Install build tools
+        run: |
+          if command -v apk >/dev/null 2>&1; then
+            apk add --no-cache build-base cmake git bash zip ccache
+          else
+            apt-get update && apt-get install -y build-essential cmake git zip ccache
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-psp-${{ github.run_id }}
+          restore-keys: |
+            ccache-psp-
+
+      - name: Configure
+        run: |
+          export PSPDEV="${PSPDEV:-/usr/local/pspdev}"
+          export CCACHE_DIR="$PWD/.ccache"
+          cmake -B build/psp-release -G "Unix Makefiles" \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/psp_toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPLATFORM=PSP \
+            -DPSP_APP=GAME \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: |
+          export PSPDEV="${PSPDEV:-/usr/local/pspdev}"
+          export CCACHE_DIR="$PWD/.ccache"
+          cmake --build build/psp-release --parallel 4
+
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp bin/psp/OptiCraft-PSP.zip dist/OptiCraft-PSP.zip
+          cp bin/psp/OptiCraft.unstripped.elf dist/ || true
+          cp bin/psp/OptiCraft.map dist/ || true
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OptiCraft-PSP
+          path: dist/OptiCraft-PSP.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OptiCraft-PSP-debug-symbols
+          path: |
+            dist/OptiCraft.unstripped.elf
+            dist/OptiCraft.map
+          if-no-files-found: warn
+
+      - name: Publish as release "psp-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -e
+          api="https://api.github.com/repos/$REPO"
+          auth="Authorization: Bearer $GH_TOKEN"
+          apk add --no-cache curl jq >/dev/null 2>&1 || true
+          id=$(curl -fsS -H "$auth" "$api/releases/tags/psp-latest" | jq -r .id || true)
+          if [ -z "$id" ] || [ "$id" = "null" ]; then
+            id=$(curl -fsS -X POST -H "$auth" "$api/releases" \
+              -d "{\"tag_name\":\"psp-latest\",\"target_commitish\":\"$SHA\",\"name\":\"PSP build (latest)\",\"prerelease\":true,\"body\":\"OptiCraft-PSP.zip: extract at the root of the Memory Stick / PSP Go storage (assets.pak stays where it is).\"}" | jq -r .id)
+          fi
+          old=$(curl -fsS -H "$auth" "$api/releases/$id/assets" | jq -r '.[] | select(.name=="OptiCraft-PSP.zip") | .id')
+          for a in $old; do curl -fsS -X DELETE -H "$auth" "$api/releases/assets/$a"; done
+          curl -fsS -X POST -H "$auth" -H "Content-Type: application/zip" \
+            --data-binary @dist/OptiCraft-PSP.zip \
+            "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=OptiCraft-PSP.zip" >/dev/null
+          curl -fsS -X PATCH -H "$auth" "$api/releases/$id" \
+            -d "{\"body\":\"OptiCraft-PSP.zip: extract at the root of the Memory Stick / PSP Go storage (assets.pak stays where it is). Built from $BRANCH @ $SHA.\"}" >/dev/null
