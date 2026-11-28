@@ -166,7 +166,7 @@
     },
     {
       "name": "psp-release",
-      "displayName": "PSP Release (full game, not buildable yet)",
+      "displayName": "PSP Release (full game)",
       "inherits": "psp-bringup",
       "binaryDir": "${sourceDir}/build/psp-release",
       "cacheVariables": {

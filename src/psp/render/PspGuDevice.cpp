@@ -33,78 +33,7 @@ PspFramePacer g_pacer(2);
 PspGu::Prof g_prof;
 PspGu::Stats g_stats;
 std::size_t g_vramNext = 0;
-// Presentation diagnostics (boot.log "frames:" line).
-struct FrameDiag { unsigned empty = 0, emptyRun = 0, maxEmptyRun = 0, startFail = 0, syncErr = 0, dispMismatch = 0, sameBuf = 0, flipWaits = 0, lateFlips = 0, geMissed = 0; };
-unsigned g_sentinelCounter = 1;
-FrameDiag g_diag;
-bool g_flipPending = false;
-unsigned g_flipVcount = 0;
-struct CallerDiag { void *ra = nullptr; unsigned frames = 0, empty = 0; };
-CallerDiag g_callers[8];
-
-int noteCaller(bool empty)
-{
-    void *ra = PspGu::g_presentCaller;
-    PspGu::g_presentCaller = nullptr;
-    for (int i = 0; i < 8; ++i)
-    {
-        CallerDiag &c = g_callers[i];
-        if (c.ra == ra || c.ra == nullptr)
-        {
-            c.ra = ra;
-            ++c.frames;
-            if (empty) ++c.empty;
-            return i;
-        }
-    }
-    return -1;
-}
-
-// The last 16 presents, written to boot.log on a screenshot (L+R+SELECT) or a HANG, so the moment an
-// old picture shows up can be inspected.
-struct PresentRec { unsigned t; signed char caller; unsigned char empty; unsigned short draws; unsigned verts; unsigned fb; int geState; };
-PresentRec g_presents[16];
-unsigned g_presentPos = 0;
-
-int callerIndex(void *ra)
-{
-    for (int i = 0; i < 8; ++i)
-        if (g_callers[i].ra == ra) return i;
-    return -1;
-}
-
-void dumpPresents(const char *why)
-{
-    PspSystem::bootTrace("last presents (%s), newest first: [ms caller empty draws verts fb ge]\n", why);
-    char line[260];
-    int n = 0;
-    for (unsigned k = 0; k < 16 && k < g_presentPos; ++k)
-    {
-        const PresentRec &p = g_presents[(g_presentPos - 1 - k) & 15];
-        n += std::snprintf(line + n, sizeof(line) - n, " [%u c%d %s d%u v%u %06x g%d]", p.t, (int)p.caller,
-                           p.empty ? "E" : "-", (unsigned)p.draws, p.verts, p.fb, p.geState);
-        if (n > 200 || k == 15 || k + 1 >= g_presentPos)
-        {
-            PspSystem::bootTrace("%s\n", line);
-            n = 0;
-        }
-    }
-}
-
-void hangHook() { dumpPresents("hang"); }
-
-void dumpCallers()
-{
-    char line[260];
-    int n = std::snprintf(line, sizeof(line), "present callers (ra frames/empty):");
-    for (const CallerDiag &c : g_callers)
-    {
-        if (!c.ra) break;
-        n += std::snprintf(line + n, sizeof(line) - n, " %p %u/%u", c.ra, c.frames, c.empty);
-        if (n > 220) break;
-    }
-    PspSystem::bootTrace("%s\n", line);
-}
+unsigned g_emptyFrames = 0;
 }
 
 extern void pspRenderInvalidateState();
@@ -260,7 +189,15 @@ bool oskEdit(const std::string &initial, const char *desc, int limit, std::strin
     return changed;
 }
 
-// render.ini: tiny "key=1" text file so rendering experiments need no rebuild.
+// render.ini: tiny "key=value" text file beside the EBOOT, so rendering switches need no rebuild.
+static int iniInt(const char *buf, const char *key, int fallback)
+{
+    const char *k = std::strstr(buf, key);
+    if (!k)
+        return fallback;
+    return std::atoi(k + std::strlen(key));
+}
+
 static void loadRenderIni()
 {
     char path[300];
@@ -274,16 +211,17 @@ static void loadRenderIni()
     if (n <= 0)
         return;
     buf[n] = 0;
-    PspGu::g_dbgNoIndex = std::strstr(buf, "noindex=0") == nullptr;
-    PspGu::g_dbgTexSync = std::strstr(buf, "texsync=0") == nullptr;
-    PspGu::g_dbgFlushAll = std::strstr(buf, "flush=1") != nullptr;
-    PspGu::g_dbgNoClip = std::strstr(buf, "noclip=1") != nullptr;
-    PspGu::g_dbgDefer = std::strstr(buf, "defer=1") != nullptr;
-    PspGu::g_skipEmpty = std::strstr(buf, "skipempty=0") == nullptr;
-    PspGu::g_lateFlip = std::strstr(buf, "lateflip=1") != nullptr;
-    if (const char *k = std::strstr(buf, "skip=")) PspGu::g_dbgSkip = static_cast<unsigned>(std::atoi(k + 5));
+    PspGu::g_noIndexMode = iniInt(buf, "noindex=", PspGu::g_noIndexMode);
+    PspGu::g_texSyncMode = iniInt(buf, "texsync=", PspGu::g_texSyncMode);
+    PspGu::g_dbgFlushAll = iniInt(buf, "flush=", 0) != 0;
+    PspGu::g_dbgNoClip = iniInt(buf, "noclip=", 0) != 0;
+    PspGu::g_dbgDefer = iniInt(buf, "defer=", 0) != 0;
+    PspGu::g_skipEmpty = iniInt(buf, "skipempty=", 1) != 0;
+    PspGu::g_lateFlip = iniInt(buf, "lateflip=", 1) != 0;
+    PspGu::g_perfLog = iniInt(buf, "perf=", 0) != 0;
+    PspGu::g_dbgSkip = static_cast<unsigned>(iniInt(buf, "skip=", 0));
     if (const char *k = std::strstr(buf, "near=")) { const float v = static_cast<float>(std::atof(k + 5)); if (v >= 0.05f && v <= 4.0f) PspGu::g_nearPlane = v; }
-    PspSystem::bootTrace("render.ini: lateflip=%d skipempty=%d defer=%d skip=%u near=%.2f noindex=%d texsync=%d flush=%d noclip=%d\n", PspGu::g_lateFlip, PspGu::g_skipEmpty, PspGu::g_dbgDefer, PspGu::g_dbgSkip, (double)PspGu::g_nearPlane, PspGu::g_dbgNoIndex, PspGu::g_dbgTexSync, PspGu::g_dbgFlushAll, PspGu::g_dbgNoClip);
+    PspSystem::bootTrace("render.ini: lateflip=%d skipempty=%d perf=%d defer=%d skip=%u near=%.2f noindex=%d texsync=%d flush=%d noclip=%d\n", PspGu::g_lateFlip, PspGu::g_skipEmpty, PspGu::g_perfLog, PspGu::g_dbgDefer, PspGu::g_dbgSkip, (double)PspGu::g_nearPlane, PspGu::g_noIndexMode, PspGu::g_texSyncMode, PspGu::g_dbgFlushAll, PspGu::g_dbgNoClip);
 }
 
 bool init()
@@ -291,7 +229,6 @@ bool init()
     if (g_init)
         return true;
     loadRenderIni();
-    PspSystem::g_hangHook = hangHook;
     for (int i = 0; i < 2; ++i)
     {
         g_arena[i] = static_cast<unsigned char *>(memalign(64, kArenaBytes));
@@ -354,7 +291,6 @@ static void maybeScreenshot()
     prevCombo = now;
     if (!fire || shots >= 8)
         return;
-    dumpPresents("screenshot");
     void *top = nullptr; int bw = 0, fmt = 0;
     sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_NEXTFRAME);
     if (!top || bw <= 0 || fmt != PSP_DISPLAY_PIXEL_FORMAT_8888)
@@ -400,40 +336,32 @@ static void maybeScreenshot()
 
 static void startList()
 {
-    int rc = sceGuStart(GU_DIRECT, g_list);
+    const int rc = sceGuStart(GU_DIRECT, g_list);
     if (rc < 0)
     {
-        ++g_diag.startFail;
-        if (g_diag.startFail <= 5)
+        static int logged = 0;
+        if (logged++ < 5)
             PspSystem::bootTrace("present: sceGuStart failed 0x%08x\n", (unsigned)rc);
     }
 }
 
-extern "C" int ge_list_executed[]; // libpspgu: id of the list sceGuStart queued
-
-// Waits for the GE; returns the list's state afterwards (0 = done).
-static int syncList()
+static void nextArena()
 {
-    const int rc = sceGuSync(0, 0);
-    if (rc < 0)
-    {
-        ++g_diag.syncErr;
-        if (g_diag.syncErr <= 5)
-            PspSystem::bootTrace("present: sceGuSync error 0x%08x\n", (unsigned)rc);
-    }
-    return sceGeListSync(ge_list_executed[0], 1);
+    g_arenaIndex ^= 1;
+    g_arenaUsed = 0;
+    g_arenaFlushed = 0;
 }
 
-static void recordPresent(int caller, bool empty, unsigned fb, int geState)
+// One line a minute in boot.log (buffered, so it costs no frame): enough to see a slow memory leak or
+// a frame-rate problem in a log sent after a crash. render.ini perf=1 adds the detailed phase lines.
+static void statusLine(std::uint64_t frameSumUs, unsigned frames)
 {
-    PresentRec &p = g_presents[g_presentPos++ & 15];
-    p.t = PspSystem::millis();
-    p.caller = static_cast<signed char>(caller);
-    p.empty = empty ? 1 : 0;
-    p.draws = static_cast<unsigned short>(g_stats.drawCalls > 65535 ? 65535 : g_stats.drawCalls);
-    p.verts = g_stats.vertices;
-    p.fb = fb;
-    p.geState = geState;
+    const struct mallinfo mi = mallinfo();
+    PspSystem::bootTrace("status: %.1f fps, slow %u/%u, empty %u, heap used %u KB free %u KB (arena %u KB), draws %u verts %u, frame arena peak %u KB drops %u, audio blocks %u err %d\n",
+                         frames * 1.0e6 / (double)(frameSumUs ? frameSumUs : 1), g_pacer.slowFrames(), g_pacer.frames(), g_emptyFrames,
+                         (unsigned)(mi.uordblks / 1024), (unsigned)(mi.fordblks / 1024), (unsigned)(mi.arena / 1024),
+                         g_stats.lastDrawCalls, g_stats.lastVertices, g_stats.arenaPeakBytes / 1024, g_stats.arenaDrops,
+                         (unsigned)g_pspAudioBlocks, (int)g_pspAudioLastError);
 }
 
 void present()
@@ -442,133 +370,71 @@ void present()
         return;
 
     // A frame that drew and cleared nothing would flip a back buffer still holding a picture from two
-    // frames ago (the world list flashing over the loading screen). Run the list, but keep showing the
+    // frames ago (the world flashing over the loading screen). Run the list, but keep showing the
     // current front buffer.
-    const int caller = noteCaller(g_stats.drawCalls == 0);
     if (g_stats.drawCalls == 0 && g_skipEmpty)
     {
         flushArena();
         sceGuFinish();
-        const int ge = syncList();
-        recordPresent(caller, true, 0xFFFFFF, ge);
+        sceGuSync(0, 0);
         releaseDeferred();
-        g_arenaIndex ^= 1;
-        g_arenaUsed = 0;
-        g_arenaFlushed = 0;
+        nextArena();
         PspSystem::heartbeat();
-        ++g_diag.empty;
-        if (++g_diag.emptyRun == 30)
-            PspSystem::bootTrace("present: 30 empty frames in a row (nothing drawn, screen held)\n");
+        ++g_emptyFrames;
         startList();
         return;
     }
-    if (g_diag.emptyRun > g_diag.maxEmptyRun) g_diag.maxEmptyRun = g_diag.emptyRun;
-    g_diag.emptyRun = 0;
 
     // Make the CPU-written vertex data visible to the GE, then run the frame.
     if (g_dbgFlushAll) sceKernelDcacheWritebackAll(); else flushArena();
-    // Frame profile for boot.log: how long the CPU took to build the frame vs how long the GE
-    // then needed to draw it (the two are not overlapped yet).
-    static std::uint64_t lastEnd = 0, geSum = 0, frameSum = 0, workSum = 0, lastReturn = 0;
-    static unsigned profFrames = 0, profLines = 0;
-    const std::uint64_t t0 = PspSystem::micros();
-    if (lastReturn) workSum += t0 - lastReturn;
-    // Sentinel: one pixel in the bottom-right corner carrying the frame number. Read back after the GE
-    // is done: if it is not there, the GE did not draw this frame into the buffer about to be shown.
-    const unsigned sentinel = 0xFF000000u | ((g_sentinelCounter++ * 2654435761u) & 0x00FFFFFFu);
-    {
-        struct V { unsigned color; short x, y, z; };
-        V *v = static_cast<V *>(sceGuGetMemory(2 * sizeof(V)));
-        v[0] = {sentinel, short(kScreenWidth - 1), short(kScreenHeight - 1), 0};
-        v[1] = {sentinel, short(kScreenWidth), short(kScreenHeight), 0};
-        sceGuDisable(GU_TEXTURE_2D);
-        sceGuDisable(GU_BLEND);
-        sceGuDisable(GU_DEPTH_TEST);
-        sceGuDisable(GU_ALPHA_TEST);
-        sceGuDisable(GU_FOG);
-        sceGuDisable(GU_LIGHTING);
-        sceGuPixelMask(0);
-        sceGuScissor(0, 0, kScreenWidth, kScreenHeight);
-        sceGuDrawArray(GU_SPRITES, GU_COLOR_8888 | GU_VERTEX_16BIT | GU_TRANSFORM_2D, 2, nullptr, v);
-        pspRenderInvalidateState();
-    }
-    sceGuFinish(); // submit: the GE starts drawing now, in parallel with the pacing wait below
+    sceGuFinish(); // submit: the GE finishes drawing in parallel with the pacing wait below
+
+    // Frame timing for the log lines.
+    static std::uint64_t lastEnd = 0, geSum = 0, frameSum = 0, workSum = 0, lastReturn = 0, minuteSum = 0;
+    static unsigned profFrames = 0, minuteFrames = 0;
     const std::uint64_t t1 = PspSystem::micros();
-    if (lastEnd) frameSum += t1 - lastEnd;
+    if (lastReturn) workSum += t1 - lastReturn;
+    if (lastEnd) { frameSum += t1 - lastEnd; minuteSum += t1 - lastEnd; ++minuteFrames; }
     lastEnd = t1;
     if (++profFrames == 120)
     {
-        if (profLines++ < 90)
-            PspSystem::bootTrace("perf: %u us/frame (%.1f fps), work %u us (tick %u light %u render %u display %u), GE+wait %u us, draws %u verts %u, screen open %u/120 (world %u overlay %u clear %u screen %u)",
-                                 (unsigned)(frameSum / 119), 119.0e6 / (double)(frameSum ? frameSum : 1),
+        if (g_perfLog)
+        {
+            PspSystem::bootTrace("perf: %u us/frame (%.1f fps), work %u us (tick %u light %u render %u display %u), GE+wait %u us, draws %u verts %u, screen open %u/120 (world %u overlay %u clear %u screen %u)\n",
+                                 (unsigned)(frameSum / 120), 120.0e6 / (double)(frameSum ? frameSum : 1),
                                  (unsigned)(workSum / 120), g_prof.tick / 120, g_prof.light / 120, g_prof.render / 120,
                                  g_prof.display / 120, (unsigned)(geSum / 120),
                                  g_stats.lastDrawCalls, g_stats.lastVertices, g_prof.gui, g_prof.world / 120, g_prof.overlay / 120, g_prof.clear / 120, g_prof.screen / 120);
-            { const struct mallinfo mi = mallinfo(); PspSystem::bootTrace("mem: heap used %u KB, arena %u KB, arenaDrops %u, audio blocks %u voices %d err %d\n", (unsigned)(mi.uordblks / 1024), (unsigned)(mi.arena / 1024), (unsigned)g_stats.arenaDrops, (unsigned)g_pspAudioBlocks, (int)g_pspAudioVoices, (int)g_pspAudioLastError); }
-            PspSystem::bootTrace("frames: empty %u (longest run %u), startFail %u, syncErr %u, dispMismatch %u, sameBuf %u, lateFlips %u flipWaits %u, geMissed %u\n", g_diag.empty, g_diag.maxEmptyRun, g_diag.startFail, g_diag.syncErr, g_diag.dispMismatch, g_diag.sameBuf, g_diag.lateFlips, g_diag.flipWaits, g_diag.geMissed);
-            dumpCallers();
             PspProfile::dump();
-            g_prof = Prof();
-            workSum = 0;
-        profFrames = 0; geSum = 0; frameSum = 0;
+        }
+        g_prof = Prof();
+        workSum = 0; profFrames = 0; geSum = 0; frameSum = 0;
+    }
+    if (minuteSum >= 60ull * 1000000ull)
+    {
+        statusLine(minuteSum, minuteFrames);
+        minuteSum = 0; minuteFrames = 0;
     }
 
-    // On time: wait for the 30 fps slot as before. Late (most frames in the world): flip now and only
-    // wait for the vblank if the GE is about to draw into the old front buffer before it happened
-    // (waitFlip, called before the next frame's first draw). The game tick runs in between.
+    // Pacing. On time: wait for the 30 fps slot (every 2nd vblank). Late (the frame took longer than
+    // its slot, which is most frames in a busy world): show it as soon as the GE is done instead of
+    // waiting for one more vblank, which would turn 25 fps into 20. render.ini lateflip=0 restores the
+    // strict vblank wait (no tearing, lower frame rate).
     const unsigned vcNow = sceDisplayGetVcount();
     const bool lateFlip = g_lateFlip && g_pacer.late(vcNow);
     unsigned waits = lateFlip ? 0u : g_pacer.waitsNeeded(vcNow);
     while (waits--)
         sceDisplayWaitVblankStart();
-    const int geState = syncList(); // the frame must be complete before it is flipped to the screen
+    sceGuSync(0, 0); // the frame must be complete before it is shown
     releaseDeferred();
     geSum += PspSystem::micros() - t1;
     g_pacer.presented(sceDisplayGetVcount());
-    {
-        // Check that the display really points at the buffer just drawn and the GE moves on to the other.
-        const unsigned newDraw = reinterpret_cast<unsigned>(sceGuSwapBuffers()) & 0x1FFFFFu;
-        void *top = nullptr; int bw = 0, fmt = 0;
-        sceDisplayGetFrameBuf(&top, &bw, &fmt, PSP_DISPLAY_SETBUF_NEXTFRAME);
-        const unsigned disp = reinterpret_cast<unsigned>(top) & 0x1FFFFFu;
-        recordPresent(caller, false, disp, geState);
-        {
-            const unsigned got = *reinterpret_cast<volatile unsigned *>(0x44000000u + disp +
-                                     ((kScreenHeight - 1) * kBufferWidth + (kScreenWidth - 1)) * 4u);
-            if (got != sentinel)
-            {
-                ++g_diag.geMissed;
-                if (g_diag.geMissed <= 8)
-                    PspSystem::bootTrace("present: GE did not draw frame into %06x (pixel %08x, want %08x, draws %u, ge %d)\n",
-                                         disp, got, sentinel, g_stats.drawCalls, geState);
-            }
-        }
-        if (lateFlip)
-        {
-            ++g_diag.lateFlips;
-            g_flipPending = true;
-            g_flipVcount = sceDisplayGetVcount();
-        }
-        if (disp == newDraw)
-        {
-            ++g_diag.sameBuf;
-            if (g_diag.sameBuf <= 5) PspSystem::bootTrace("present: display and draw buffer are the same (%06x)\n", disp);
-        }
-        else if (disp != 0 && disp != kFrameBufferBytes)
-        {
-            ++g_diag.dispMismatch;
-            if (g_diag.dispMismatch <= 5) PspSystem::bootTrace("present: display shows unexpected buffer %06x (draw %06x)\n", disp, newDraw);
-        }
-    }
+    sceGuSwapBuffers();
     maybeScreenshot();
     PspSystem::heartbeat();
     lastReturn = PspSystem::micros();
 
     ++g_stats.frames;
-    if (g_stats.frames == 1 || g_stats.frames == 2 || g_stats.frames == 10 || g_stats.frames == 100 ||
-        g_stats.frames == 1000)
-        PspSystem::bootTrace("present: frame %u (draws %u, verts %u, slow %u)\n", g_stats.frames,
-                             g_stats.lastDrawCalls, g_stats.lastVertices, g_stats.slowFrames);
     g_stats.slowFrames = g_pacer.slowFrames();
     g_stats.slowInARow = g_pacer.slowFramesInARow();
     if (g_arenaUsed > g_stats.arenaPeakBytes)
@@ -578,9 +444,7 @@ void present()
     g_stats.drawCalls = 0;
     g_stats.vertices = 0;
 
-    g_arenaIndex ^= 1;
-    g_arenaUsed = 0;
-    g_arenaFlushed = 0;
+    nextArena();
     startList();
 }
 
@@ -595,20 +459,6 @@ void *frameAlloc(std::size_t bytes)
     void *p = g_arena[g_arenaIndex] + g_arenaUsed;
     g_arenaUsed += aligned;
     return p;
-}
-
-void waitFlip()
-{
-    if (!g_flipPending)
-        return;
-    g_flipPending = false;
-    // The display switches buffers at the next vblank; until then the buffer the GE is about to clear
-    // is still on screen.
-    if (sceDisplayGetVcount() == g_flipVcount)
-    {
-        ++g_diag.flipWaits;
-        sceDisplayWaitVblankStart();
-    }
 }
 
 void flushArena()

@@ -22,6 +22,23 @@ CONTROLS (menus)
 SAVING (protects your Memory Stick)
   The game NEVER autosaves and never writes while you play. Your world is saved
   only when you pick "Save and quit to title" from the pause menu. If you press
-  HOME and exit, the session is not saved. No swap file, no logging.
+  HOME and exit, the session is not saved. No swap file. The only other write is
+  boot.log next to EBOOT.PBP: a few KB per session, written in one go about once
+  a minute (send it along when you report a problem).
 
-Needs assets.pak next to EBOOT.PBP (already included in this zip).
+GAME DATA
+  assets.pak (and the optional music1.pak ... music3.pak) must sit next to
+  EBOOT.PBP in PSP/GAME/OptiCraft. They are not part of this zip: when you
+  update, copy only the new EBOOT.PBP and keep your data files.
+
+WORLDS
+  New worlds made on the PSP use a simplified, fast terrain generator. For the
+  full Minecraft 1.2.5 terrain (caves, ravines, villages, strongholds...) build
+  a world on a PC with OptiCraftPSPWorldGen and copy it to
+  PSP/SAVEDATA/OPTICRAFT/saves/<name>.
+
+RENDER.INI (optional, next to EBOOT.PBP; one key=value per line)
+  lateflip=0   strict vblank wait: no tearing, but a lower frame rate
+  noindex=2 texsync=2   rendering workarounds on every small draw, as in
+               builds test94-test111 (slower; try it if you see broken polygons)
+  perf=1       detailed timing lines in boot.log

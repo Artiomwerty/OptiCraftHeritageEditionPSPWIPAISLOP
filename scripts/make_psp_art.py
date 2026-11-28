@@ -4,6 +4,7 @@ import glob, os, random
 from PIL import Image, ImageDraw, ImageFont
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets", "psp")
+os.makedirs(OUT, exist_ok=True)
 FONT = (glob.glob("/usr/share/fonts/**/DejaVuSans-Bold.ttf", recursive=True) or [None])[0]
 
 

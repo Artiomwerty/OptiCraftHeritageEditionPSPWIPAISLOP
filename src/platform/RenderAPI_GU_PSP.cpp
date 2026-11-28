@@ -214,11 +214,37 @@ Texture *boundTex()
 // Reuse VRAM blocks of equal size freed by deleted textures.
 struct VramBlock { int offset; std::size_t bytes; };
 std::vector<VramBlock> g_vramFree;
-// The GE executes the frame's command list only when the frame is presented, and the list points at
-// vertex / texture memory rather than copying it. Anything freed mid-frame must therefore stay intact
-// until the frame has been drawn, or earlier draws read recycled memory (stretched quads, random
-// triangles). Freed blocks wait here and are released by PspGu::releaseDeferred() after the GE finishes.
+// The frame's command list points at vertex / texture memory rather than copying it, and the GE may
+// still be working through earlier draws while later ones are recorded. Memory that must outlive the
+// frame's drawing waits here and is released by PspGu::releaseDeferred() after the GE has finished.
 std::vector<void *> g_deferredFree;
+// Heap blocks standing in for the per-frame vertex arena when that is full (see frameMemory).
+struct FrameHeapBlock { void *p; std::size_t bytes; };
+std::vector<FrameHeapBlock> g_frameHeap;
+
+// Per-frame vertex memory: the arena, or the heap when the arena is exhausted (freed once the GE has
+// drawn the frame), so a busy frame never silently loses draws.
+void *frameMemory(std::size_t bytes)
+{
+    if (void *p = PspGu::frameAlloc(bytes))
+        return p;
+    void *p = memalign(16, bytes ? bytes : 16);
+    if (p)
+        g_frameHeap.push_back({p, bytes});
+    return p;
+}
+
+// Makes vertex data written by the CPU visible to the GE right before the draw that reads it.
+void flushVertexMemory(const void *p)
+{
+    for (std::size_t i = g_frameHeap.size(); i-- > 0;)
+        if (g_frameHeap[i].p == p)
+        {
+            sceKernelDcacheWritebackRange(p, static_cast<unsigned>(g_frameHeap[i].bytes));
+            return;
+        }
+    PspGu::flushArena();
+}
 std::vector<VramBlock> g_vramPending;
 
 int vramTake(std::size_t bytes)
@@ -603,6 +629,8 @@ void applyLighting(bool meshLit)
     }
 }
 
+bool g_orthoDraw = false; // set by applyState: the draw uses an orthographic projection (GUI)
+
 void applyState(bool meshLit)
 {
     applyViewport();
@@ -617,7 +645,8 @@ void applyState(bool meshLit)
         bool flat2d = false;
         const Mat4 &pr = g_stacks[SlotProjection].cur();
         const Mat4 &mv = g_stacks[SlotModelView].cur();
-        if (pr.m[11] == 0.0f)
+        g_orthoDraw = pr.m[11] == 0.0f;
+        if (g_orthoDraw)
         {
             const float e = 1e-4f;
             auto z = [e](float v) { return v < e && v > -e; };
@@ -685,57 +714,39 @@ void applyState(bool meshLit)
     uploadMatrices();
 }
 
-// Diagnostic: describes the first few draws after the title screen is up (boot.log).
-void traceDraw(const PackedGeom &g)
+// render.ini noindex / texsync: 0 never, 1 GUI (orthographic) draws, 2 any draw of up to 4096 vertices.
+inline bool workaroundApplies(int mode, int vertexCount)
 {
-    static int traced = 0;
-    if (traced >= 36 || PspGu::stats().frames < 4) return;
-    {
-        const Mat4 &p0 = g_stacks[SlotProjection].cur();
-        if (p0.m[11] != 0.0f) return; // only orthographic (GUI) draws are interesting
-    }
-    ++traced;
-    const float *f = static_cast<const float *>(g.verts);
-    const Texture *t = boundTex();
-    const Mat4 &pr = g_stacks[SlotProjection].cur();
-    const Mat4 &mv = g_stacks[SlotModelView].cur();
-    PspSystem::bootTrace("draw#%d prim=%d n=%d lit=%d tex2d=%d bound=%d(%dx%d%s) blend=%d(%d,%d) at=%d dt=%d dm=%d cull=%d\n",
-        traced, static_cast<int>(g.prim), g.vertexCount, g.lit, g.lit ? 0 : g_s.tex2d, g_boundTexture,
-        t ? t->w : 0, t ? t->h : 0, (t && t->created) ? "" : ",NOT CREATED", g_s.blend,
-        static_cast<int>(g_s.blendSrc), static_cast<int>(g_s.blendDst), g_s.alphaTest, g_s.depthTest,
-        g_s.depthMask, g_s.cull);
-    PspSystem::bootTrace("   v0 uv=%.3f,%.3f col=%08x xyz=%.1f,%.1f,%.1f  proj[0,5,10,12,13,14]=%.4f %.4f %.4f %.1f %.1f %.1f  mv[12,13,14]=%.1f %.1f %.1f\n",
-        f[0], f[1], *reinterpret_cast<const unsigned *>(f + 2), f[3], f[4], f[5],
-        pr.m[0], pr.m[5], pr.m[10], pr.m[12], pr.m[13], pr.m[14], mv.m[12], mv.m[13], mv.m[14]);
+    if (mode <= 0) return false;
+    if (mode == 1) return g_orthoDraw;
+    return vertexCount <= 4096;
 }
 
 void submit(const PackedGeom &g)
 {
     if (!g.verts || g.vertexCount <= 0) return;
-    PspGu::waitFlip();
-    // traceDraw(g);
     applyState(g.lit);
+    const std::size_t vsize = PspPack::vertexBytes(g.lit);
     const void *vertsToDraw = g.verts;
     if (g.needsColor && g.packedColor != g_s.curColor && !g_s.lightmap)
     {
-        const std::size_t vs = PspPack::vertexBytes(g.lit);
-        unsigned char *copy = static_cast<unsigned char *>(PspGu::frameAlloc(static_cast<std::size_t>(g.vertexCount) * vs));
+        unsigned char *copy = static_cast<unsigned char *>(frameMemory(static_cast<std::size_t>(g.vertexCount) * vsize));
         if (copy)
         {
-            std::memcpy(copy, g.verts, static_cast<std::size_t>(g.vertexCount) * vs);
+            std::memcpy(copy, g.verts, static_cast<std::size_t>(g.vertexCount) * vsize);
             for (int i = 0; i < g.vertexCount; ++i)
-                std::memcpy(copy + static_cast<std::size_t>(i) * vs + 8, &g_s.curColor, sizeof(std::uint32_t));
+                std::memcpy(copy + static_cast<std::size_t>(i) * vsize + 8, &g_s.curColor, sizeof(std::uint32_t));
             vertsToDraw = copy;
         }
     }
     const int vtype = GU_TEXTURE_32BITF | GU_COLOR_8888 | GU_VERTEX_32BITF | GU_TRANSFORM_3D | (g.lit ? GU_NORMAL_8BIT : 0);
-    const std::size_t vsize = PspPack::vertexBytes(g.lit);
-    if (PspGu::g_dbgTexSync && g.vertexCount <= 4096) { sceGuTexFlush(); sceGuTexSync(); }
-    if (g.prim == PspPack::Prim::QuadsIndexed && PspGu::g_dbgNoIndex && g.vertexCount <= 4096)
+    if (workaroundApplies(PspGu::g_texSyncMode, g.vertexCount)) { sceGuTexFlush(); sceGuTexSync(); }
+    if (g.prim == PspPack::Prim::QuadsIndexed && workaroundApplies(PspGu::g_noIndexMode, g.vertexCount))
     {
-        // Experiment (render.ini noindex=1): expand quads to a plain triangle list, no index buffer.
+        // GUI quads are sent as a plain triangle list: indexed GUI draws lost triangles on real hardware
+        // (test93/94). World geometry stays indexed, straight from its own memory, with no per-frame copy.
         const int quads = g.vertexCount / 4;
-        unsigned char *tri = static_cast<unsigned char *>(PspGu::frameAlloc(static_cast<std::size_t>(quads) * 6 * vsize));
+        unsigned char *tri = static_cast<unsigned char *>(frameMemory(static_cast<std::size_t>(quads) * 6 * vsize));
         if (tri)
         {
             const unsigned char *srcv = static_cast<const unsigned char *>(vertsToDraw);
@@ -743,16 +754,16 @@ void submit(const PackedGeom &g)
             for (int q = 0; q < quads; ++q)
                 for (int k = 0; k < 6; ++k)
                     std::memcpy(tri + (static_cast<std::size_t>(q) * 6 + k) * vsize, srcv + (static_cast<std::size_t>(q) * 4 + order[k]) * vsize, vsize);
-            PspGu::flushArena();
+            flushVertexMemory(tri);
             sceGuDrawArray(GU_TRIANGLES, vtype, quads * 6, nullptr, tri);
             PspGu::countDraw(static_cast<unsigned>(g.vertexCount));
             return;
         }
     }
+    flushVertexMemory(vertsToDraw);
     if (g.prim == PspPack::Prim::QuadsIndexed)
     {
         if (!ensureQuadIndices()) return;
-        PspGu::flushArena();
         int quads = g.vertexCount / 4;
         const unsigned char *base = static_cast<const unsigned char *>(vertsToDraw);
         while (quads > 0)
@@ -776,7 +787,6 @@ void submit(const PackedGeom &g)
     case PspPack::Prim::TriangleFan: gePrim = GU_TRIANGLE_FAN; break;
     default: break;
     }
-    PspGu::flushArena();
     sceGuDrawArray(gePrim, vtype, g.vertexCount, nullptr, vertsToDraw);
     PspGu::countDraw(static_cast<unsigned>(g.vertexCount));
 }
@@ -787,7 +797,7 @@ bool drawImmediate(const RenderInterleavedMesh &mesh)
     const PspPack::Options opt = packOptions();
     const std::size_t bytes = static_cast<std::size_t>(PspPack::maxVertices(mesh)) *
                               PspPack::vertexBytes(mesh.hasNormals);
-    void *mem = PspGu::frameAlloc(bytes);
+    void *mem = frameMemory(bytes);
     if (!mem) return false;
     PspPack::Result res;
     if (!PspPack::pack(mesh, opt, mem, res)) return false;
@@ -1227,7 +1237,6 @@ void renderClear(unsigned int mask)
     // The clear is scissored like any draw: apply a viewport set since the last draw first, or the
     // clear covers only the previous region (and old depth then rejects parts of the new frame).
     applyViewport();
-    PspGu::waitFlip();
     sceGuClearColor(packColor(g_s.clearColor[0], g_s.clearColor[1], g_s.clearColor[2], g_s.clearColor[3]));
     sceGuClearDepth(static_cast<unsigned>((1.0f - g_s.clearDepth) * 65535.0f));
     sceGuClear(flags | (flags == (GU_COLOR_BUFFER_BIT | GU_DEPTH_BUFFER_BIT) ? GU_FAST_CLEAR_BIT : 0));
@@ -1586,15 +1595,6 @@ void renderSetLegacyPresentationGamma(bool) {}
 // Lets code that talks to sceGu directly (the debug heartbeat) force a full state re-send.
 void pspRenderInvalidateState() { resetApplied(); }
 
-void pspTraceBoundTexture(const char *tag)
-{
-    Texture *t = boundTex();
-    if (!t) { PspSystem::bootTrace("%s: no texture bound (id %d)", tag, g_boundTexture); return; }
-    PspSystem::bootTrace("%s: tex id=%d %dx%d store=%dx%d clamp=%d blur=%d created=%d px0=%08x px1=%08x",
-                         tag, g_boundTexture, t->w, t->h, t->tw, t->th, t->clamp, t->blur, t->created,
-                         t->pixels ? t->pixels[0] : 0u, t->pixels ? t->pixels[t->tw * (t->h / 2) + t->w / 2] : 0u);
-}
-
 namespace PspGu
 {
 // Called by present() once the GE has finished the frame: now it is safe to recycle memory that was
@@ -1603,6 +1603,8 @@ void releaseDeferred()
 {
     for (void *p : g_deferredFree) free(p);
     g_deferredFree.clear();
+    for (const FrameHeapBlock &b : g_frameHeap) free(b.p);
+    g_frameHeap.clear();
     for (const VramBlock &b : g_vramPending) g_vramFree.push_back(b);
     g_vramPending.clear();
 }

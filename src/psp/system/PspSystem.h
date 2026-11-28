@@ -13,9 +13,13 @@ const std::string &appDir();
 uint32_t millis();
 uint64_t micros();
 
-// Boot breadcrumbs: appends one line to <appDir>/boot.log, at most 120 lines per run, so a hang or
-// black screen can be located. Tiny (a few KB per run); never used while playing.
+// Diagnostics: adds one line to <appDir>/boot.log. Written to the file at once while the game boots;
+// once frames are flowing lines are kept in RAM and written in one go (see flushLog), so logging
+// never costs a frame or a Memory Stick write per line.
 void bootTrace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Writes buffered lines to boot.log now. Called on crash/hang/out-of-memory/exit and once a minute.
+void flushLog();
+void setLogBuffered(bool buffered);
 
 // Writes a CRASH line (epc/ra/badvaddr) to boot.log on a fatal exception.
 void installCrashHandler();

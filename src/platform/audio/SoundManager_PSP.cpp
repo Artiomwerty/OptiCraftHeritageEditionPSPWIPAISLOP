@@ -3,10 +3,12 @@
 //  * Effects are PS2-style ADPCM (.adp, APCM header + 16-byte PS-ADPCM blocks). They are decoded
 //    once to 16-bit mono PCM (the decoder is the portable one the PS2 port uses), cached, and
 //    mixed by up to kVoices voices.
-//  * Music is raw 22.05 kHz stereo 16-bit PCM (.pcm) streamed from assets.pak by a low-priority
-//    reader thread into a ring buffer. Reads only, so the Memory Stick is not worn by playback.
-//  * One mixer thread feeds a 22.05 kHz stereo SRC channel with blocking output; there is no
-//    std::thread / std::mutex here (the pthread layer on this platform is unreliable).
+//  * Music is raw 22.05 kHz mono 16-bit PCM (.pcm) streamed from assets.pak / musicN.pak into a
+//    3-second ring buffer by a reader thread. Reads only, so the Memory Stick is not worn by playback.
+//  * One mixer thread mixes at 22.05 kHz and feeds a 44.1 kHz stereo hardware channel with blocking
+//    output. It never touches the Memory Stick: a slow read (the game loading chunks at the same
+//    time) used to hold up the mixer and with it every sound.
+//  * Native PSP threads only; no std::thread / std::mutex (the pthread layer here is unreliable).
 #ifdef PSP_NO_AUDIO
 // Diagnostic build: completely silent, no statics, no decoder.
 #include "net/minecraft/src/SoundManager.h"
@@ -199,20 +201,26 @@ void startVoice(const Sample *s, float volume)
 
 struct MusicStream
 {
-    SceUID fd = -1; // opened by the game thread (path resolution is not thread-safe here)
+    SceUID fd = -1; // opened by the game thread
     std::uint32_t offset = 0, size = 0, filePos = 0;
     unsigned char *ring = nullptr;
-    std::uint32_t rd = 0, wr = 0; // byte counters (monotonic), touched only by the mixer once handed over
+    volatile std::uint32_t rd = 0; // bytes consumed, written by the mixer only
+    volatile std::uint32_t wr = 0; // bytes produced, written by the reader only
     volatile int stop = 0;
-    bool eof = false;
-    bool primed = false;
+    volatile int eof = 0;
+    volatile int primed = 0; // enough buffered to start playing
 };
 
+// Life of a stream: the game thread creates it and parks it in g_musicNext; the mixer adopts it as
+// g_musicCur and, when it has ended or was stopped, hands it to g_musicDead; the reader thread fills
+// the ring of g_musicCur and is the only one that closes and frees a stream, so a stream never
+// disappears under a read in progress. One stream exists at a time (g_musicRunning gates the start).
 std::string g_pendingDisc;
 bool g_discActive = false;
-MusicStream *volatile g_musicCur = nullptr;  // owned by the mixer thread
-MusicStream *volatile g_musicNext = nullptr; // handed over by the game thread
-volatile int g_musicRunning = 0;             // 1 from start until the mixer has released the stream
+MusicStream *volatile g_musicCur = nullptr;
+MusicStream *volatile g_musicNext = nullptr;
+MusicStream *volatile g_musicDead = nullptr;
+volatile int g_musicRunning = 0; // 1 from start until the reader has released the stream
 
 void musicRelease(MusicStream *m)
 {
@@ -222,33 +230,41 @@ void musicRelease(MusicStream *m)
     g_musicRunning = 0;
 }
 
-// Reads from the Memory Stick on the mixer thread itself, a little each block: no second thread
-// to be starved or to starve the game, and the schedule is deterministic.
-void musicRefill(MusicStream *m, std::uint32_t maxBytes)
+// One read of up to kReadChunk bytes into the ring. Returns false when there was nothing to do.
+bool musicRefill(MusicStream *m)
 {
-    if (m->eof || m->fd < 0) return;
-    while (maxBytes >= 4096)
+    if (m->eof || m->stop || m->fd < 0) return false;
+    const std::uint32_t used = m->wr - m->rd;
+    std::uint32_t want = std::min<std::uint32_t>(kReadChunk, m->size - m->filePos);
+    want &= ~3u;
+    if (!want) { m->eof = 1; m->primed = 1; return false; }
+    const std::uint32_t at = m->wr % kRingBytes;
+    want = std::min(want, kRingBytes - at);
+    if (kRingBytes - used < want) return false; // ring full
+    const int got = sceIoRead(m->fd, m->ring + at, want);
+    if (got <= 0) { m->eof = 1; m->primed = 1; return false; }
+    m->filePos += static_cast<std::uint32_t>(got);
+    if (m->filePos >= m->size) m->eof = 1;
+    m->wr = m->wr + (static_cast<std::uint32_t>(got) & ~3u);
+    if (m->eof || m->wr - m->rd >= 48 * 1024) m->primed = 1;
+    return true;
+}
+
+int musicReaderThread(SceSize, void *)
+{
+    for (;;)
     {
-        const std::uint32_t used = m->wr - m->rd;
-        if (kRingBytes - used < 8192 || m->filePos >= m->size) break;
-        std::uint32_t want = std::min<std::uint32_t>(8192, m->size - m->filePos);
-        want &= ~3u;
-        if (!want) { m->eof = true; break; }
-        const std::uint32_t at = m->wr % kRingBytes;
-        want = std::min(want, kRingBytes - at);
-        const std::uint64_t rt0 = PspSystem::micros();
-        const int got = sceIoRead(m->fd, m->ring + at, want);
+        MusicStream *dead = g_musicDead;
+        if (dead)
         {
-            static int slowLogged = 0;
-            const std::uint64_t dt = PspSystem::micros() - rt0;
-            if (dt > 20000 && slowLogged < 10) { ++slowLogged; PspSystem::bootTrace("audio: slow music read %u us", (unsigned)dt); }
+            g_musicDead = nullptr;
+            musicRelease(dead);
         }
-        if (got <= 0) { m->eof = true; break; }
-        m->filePos += static_cast<std::uint32_t>(got);
-        m->wr += static_cast<std::uint32_t>(got) & ~3u;
-        if (m->filePos >= m->size) m->eof = true;
-        maxBytes -= std::min<std::uint32_t>(maxBytes, static_cast<std::uint32_t>(got));
+        MusicStream *m = g_musicCur;
+        if (!m || !musicRefill(m))
+            sceKernelDelayThread(40 * 1000);
     }
+    return 0;
 }
 
 // Extra music packs: musicN.pak files next to assets.pak (same MCPK format, music entries only), so the
@@ -374,13 +390,13 @@ bool musicPull(MusicStream *m, std::int16_t out[2])
 {
     // The shipped .pcm tracks are MONO 22.05 kHz 16-bit (measured: adjacent samples are smooth, and
     // piano1 runs 68 s = the real "Dry Hands"). Reading them as stereo played at double speed.
-    if (m->wr - m->rd < 2)
+    const std::uint32_t rd = m->rd;
+    if (m->wr - rd < 2)
         return false;
-    const std::uint32_t at = m->rd % kRingBytes;
-    const std::int16_t s = *reinterpret_cast<const std::int16_t *>(m->ring + at);
+    const std::int16_t s = *reinterpret_cast<const std::int16_t *>(m->ring + (rd % kRingBytes));
     out[0] = s;
     out[1] = s;
-    m->rd += 2;
+    m->rd = rd + 2;
     return true;
 }
 
@@ -421,30 +437,20 @@ int mixerThread(SceSize, void *)
 
         // Music
         MusicStream *m = g_musicCur;
-        if (m && (m->stop || (m->eof && m->wr == m->rd)))
+        if (m && (m->stop || (m->eof && m->wr - m->rd < 2)))
         {
             g_musicCur = nullptr;
-            musicRelease(m);
+            g_musicDead = m; // the reader thread closes and frees it
             m = nullptr;
         }
-        if (!m && g_musicNext)
+        if (!m && !g_musicDead && g_musicNext)
         {
             m = g_musicNext;
             g_musicNext = nullptr;
-            if (m->stop) { musicRelease(m); m = nullptr; }
-            else g_musicCur = m;
+            g_musicCur = m;
         }
-        if (m)
+        if (m && m->primed)
         {
-            if (!m->primed)
-            {
-                // Fill most of the ring before the first sample so playback never starts dry.
-                for (int k = 0; k < 6 && !m->eof && (m->wr - m->rd) < 48 * 1024; ++k)
-                    musicRefill(m, 8192);
-                m->primed = true;
-            }
-            else
-                musicRefill(m, 8192);
             const int gain = static_cast<int>(std::min(1.0f, g_musicVolume) * 200.0f);
             for (int i = 0; i < kBlockFrames; ++i)
             {
@@ -453,7 +459,7 @@ int mixerThread(SceSize, void *)
                 if (!musicPull(m, f))
                 {
                     static int dry = 0;
-                    if (dry < 10 && !m->eof) { ++dry; PspSystem::bootTrace("audio: music ring dry (rd=%u wr=%u)", m->rd, m->wr); }
+                    if (dry < 10 && !m->eof) { ++dry; PspSystem::bootTrace("audio: music ring dry (rd=%u wr=%u)", (unsigned)m->rd, (unsigned)m->wr); }
                     break;
                 }
                 g_mix[i * 2] += (f[0] * gain) >> 8;
@@ -548,6 +554,11 @@ void SoundManager::tryToSetLibraryAndCodecs()
         g_started = true;
         loaded = true;
         PspSystem::bootTrace("audio: mixer started");
+        // Between the mixer (0x18) and the game (0x20): the game cannot starve the music, and the
+        // reader spends its time asleep or waiting for the Memory Stick.
+        const SceUID rd = sceKernelCreateThread("music", musicReaderThread, 0x1C, 16 * 1024, THREAD_ATTR_USER, nullptr);
+        if (rd < 0 || sceKernelStartThread(rd, 0, nullptr) < 0)
+            PspSystem::bootTrace("audio: music reader failed to start (%d)", (int)rd);
         {
             std::vector<std::pair<std::string, std::string>> extra;
             scanExtraPaks(extra);

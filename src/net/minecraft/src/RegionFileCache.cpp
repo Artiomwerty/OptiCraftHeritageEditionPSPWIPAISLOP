@@ -51,6 +51,12 @@ static std::set<std::string> s_createdRegionDirs;
 //        never fires in normal play.
 #  if PLATFORM_PS2
 static const size_t MAX_OPEN_REGIONS = 4;
+#  elif PLATFORM_PSP
+// PSP: the Memory Stick driver allows only about ten files open at once, shared with assets.pak,
+// the music packs and the music stream. 4 covers a region corner and leaves room for the rest; with
+// 16, crossing a few region borders in one session ran out of file handles ("Unable to open region
+// file").
+static const size_t MAX_OPEN_REGIONS = 4;
 #  else
 static const size_t MAX_OPEN_REGIONS = 16;
 #  endif
