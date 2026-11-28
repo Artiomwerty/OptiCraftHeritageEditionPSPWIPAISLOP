@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [psp-port]
+    branches: [psp-port, psp-cleanup]
     paths:
       - "src/**"
       - "scripts/psp-worldgen/**"
@@ -52,6 +52,17 @@ jobs:
       - name: Build
         run: cmake --build build/gcc-release --parallel --target OptiCraft
 
+      - name: Smoke test (generate a 256x256 world and read it back)
+        run: |
+          ./bin/Release/OptiCraft.exe --pregen smoke-out Smoke 12345 256
+          ./bin/Release/OptiCraft.exe --pregen-verify smoke-out Smoke | tee verify.txt
+          ls -la smoke-out/Smoke smoke-out/Smoke/region
+          grep -q "sizeType=3" verify.txt
+          grep -q "isNewWorld=0" verify.txt
+          if grep -q "populated=0" verify.txt; then echo "unpopulated spawn chunk"; exit 1; fi
+          if grep -q "solid=0$" verify.txt; then echo "empty spawn chunk"; exit 1; fi
+        shell: bash
+
       - name: Package
         run: |
           mkdir -p dist/OptiCraftPSPWorldGen
@@ -71,6 +82,7 @@ jobs:
         shell: pwsh
 
       - name: Publish as release "psp-worldgen"
+        if: github.ref == 'refs/heads/psp-port'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
