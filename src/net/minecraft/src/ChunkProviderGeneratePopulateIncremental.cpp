@@ -320,7 +320,17 @@ bool ChunkProviderGenerate::populateStep(IChunkProvider *ichunkprovider, int_t i
     if (!populateTask.active)
         beginPopulateTask(i, j);
     else if (populateTask.chunkX != i || populateTask.chunkZ != j)
-        return false;
+    {
+        // There is one task slot. The chunk it belongs to was abandoned half-way: it was unloaded, one
+        // of its +X/+Z neighbours was unloaded so the provider dropped it from its queue, or a
+        // synchronous populate() of another chunk came in between. Returning "not finished" here
+        // forever stopped all decoration for the rest of the session (bare grass everywhere past the
+        // spawn area) and turned populate()'s wait loop into a hang. Close the stale task and serve
+        // the chunk that was asked for; the abandoned one restarts from its own seed when it is
+        // queued again.
+        finishPopulateTask();
+        beginPopulateTask(i, j);
+    }
 
     return advancePopulateTask();
 }

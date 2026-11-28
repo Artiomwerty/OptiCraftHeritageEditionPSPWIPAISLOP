@@ -431,7 +431,13 @@
 #  define PLATFORM_POPULATE_STEPS_PER_TICK             (PLATFORM_PC_LEGACY ? PC_LEGACY_POPULATE_STEPS_PER_TICK : PLATFORM_POPULATE_CHUNKS_PER_TICK)
 // See the PS2 branch above: 0 keeps the original stand-down on a tick that
 // published a column.
-#  define PLATFORM_POPULATE_STEPS_AFTER_PUBLISH        0
+#  ifdef PSP_PLATFORM
+// PSP: while the player walks a column is published on most ticks, so a full stand-down left the
+// terrain bare until they stopped. Half the normal share keeps trees appearing on the move.
+#    define PLATFORM_POPULATE_STEPS_AFTER_PUBLISH      2
+#  else
+#    define PLATFORM_POPULATE_STEPS_AFTER_PUBLISH      0
+#  endif
 #  define PLATFORM_POPULATE_BUDGET_US                  (PLATFORM_PC_LEGACY ? PC_LEGACY_POPULATE_BUDGET_US : 0)
 #  define PLATFORM_POPULATE_SNOW_COLUMNS_PER_STEP      (PLATFORM_PC_LEGACY ? PC_LEGACY_POPULATE_SNOW_COLUMNS_PER_STEP : 256)
 #  define PLATFORM_GENERATE_MAP_FEATURES               1
