@@ -66,3 +66,9 @@ Host tests (plain g++): `tests/PspControlsTests.cpp`, `tests/PspFramePacerTests.
 maps to a function with `psp-addr2line -e OptiCraft.unstripped.elf <epc>` (the ELF is a build
 artifact). `render.ini` switches are listed in `src/psp/render/PspGuDevice.h`. L+R+SELECT saves a
 screenshot (`shotNN.bmp`).
+
+## Credits
+
+The PSP port was written by Claude (Anthropic) at the request of the repository owner, who directed
+the work and tested every build on a real PSP Go: Claude Sonnet 5.5 and Claude Opus 5.5 for
+test1-test111, Claude Fable 5.2 from test112. OptiCraft Heritage Edition itself is by OptiJuegos.
